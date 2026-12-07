@@ -1275,6 +1275,7 @@ type IssueDetailChatTabProps = {
     title?: string | null;
   } | null;
   comments: IssueDetailComment[];
+  inputHistoryLiveBoundary?: IssueComment | null;
   commentsInitialLoading?: boolean;
   historyExpanded?: boolean;
   onExpandHistory?: () => void;
@@ -1435,6 +1436,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   canFalsePositiveRecoveryAction,
   legacyRecoverySourceIssue,
   comments,
+  inputHistoryLiveBoundary,
   commentsInitialLoading = false,
   historyExpanded = true,
   onExpandHistory,
@@ -1625,6 +1627,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   // adapters expose the same composer queue with an interrupt fallback.
   const runtimeSelectionKnown =
     liveRunsFetched && (!activeRunQueryEnabled || activeRunFetched);
+  const { isMobile } = useSidebar();
+  const classicTouchHistory = isMobile && classicTaskInterfaceEnabled && !conversationMode && Boolean(currentUserId);
   const queuedCommentQueueEnabled =
     !classicTaskInterfaceEnabled &&
     runtimeSelectionKnown &&
@@ -1636,8 +1640,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         await issuesApi.getQueuedComments(issueId),
         issueId,
       ),
-    enabled: queuedCommentQueueEnabled,
-    refetchInterval: (query) => queuedCommentQueueEnabled &&
+    enabled: queuedCommentQueueEnabled || classicTouchHistory,
+    refetchInterval: (query) => (queuedCommentQueueEnabled || classicTouchHistory) &&
       (liveRuntimeRun || query.state.data?.entries.length) ? 1000 : false,
   });
   const [consumedQueuedCommentIds, setConsumedQueuedCommentIds] = useState<
@@ -2364,6 +2368,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     ],
   );
 
+  const inputHistoryQueuedIds = useMemo(() => new Set([
+    ...discardedQueuedCommentIds,
+    ...(effectiveQueuedCommentQueue?.entries.map(({ comment }) => comment.id) ?? []),
+    ...(authoritativeQueuedCommentQueue?.entries
+      .filter(({ comment }) => !consumedQueuedCommentIds.has(comment.id))
+      .map(({ comment }) => comment.id) ?? []),
+  ]), [authoritativeQueuedCommentQueue, consumedQueuedCommentIds, discardedQueuedCommentIds, effectiveQueuedCommentQueue]);
+
   const storeQueuedCommentQueue = useCallback(
     (value: unknown) => {
       const queue = normalizeIssueQueuedCommentQueue(value, issueId);
@@ -2775,6 +2787,24 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             }
             issueBrief={issueBrief}
             comments={commentsForThread}
+            classicInputHistory={classicTouchHistory && currentUserId && authoritativeQueuedCommentQueue ? {
+              scope: { companyId, issueId, userId: currentUserId },
+              queuedIds: inputHistoryQueuedIds,
+              comments,
+              activity: resolvedActivity,
+              liveBoundary: inputHistoryLiveBoundary,
+            } : undefined}
+            inputHistorySource={currentUserId && !conversationMode && !classicTaskInterfaceEnabled &&
+              (!issueAssigneeAgentId || runtimeSelectionKnown) &&
+              (!queuedCommentQueueEnabled || authoritativeQueuedCommentQueue)
+              ? {
+                scope: { companyId, issueId, userId: currentUserId },
+                queuedIds: inputHistoryQueuedIds,
+                comments,
+                activity: resolvedActivity,
+                liveBoundary: inputHistoryLiveBoundary,
+              }
+              : undefined}
             interactions={presentedInteractions}
             {...(onboardingWelcomeAnimation ? { onboardingWelcomeAnimation } : {})}
             documents={documents}
@@ -3590,6 +3620,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     >(issueId ?? "pending"),
   });
   const earlierChatComments = useConversationHistoryPages(issueId, paginatedConversation, recentComments.data?.oldestCommentId, recentComments.data?.comments ?? []);
+  const inputHistoryLiveBoundary = historyExpanded
+    ? hasOlderComments ? commentPages?.pages.at(-1)?.at(-1) ?? null : undefined
+    : recentComments.data?.hasMore ? null : undefined;
   const commentAnchor = location.hash.startsWith("#comment-")
     ? location.hash.slice("#comment-".length)
     : null;
@@ -8882,6 +8915,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   canFalsePositiveRecoveryAction={canResolveBoardRecoveryAction}
                   legacyRecoverySourceIssue={legacyRecoverySourceIssue}
                   comments={threadComments}
+                  inputHistoryLiveBoundary={inputHistoryLiveBoundary}
                   commentsInitialLoading={historyExpanded ? commentsLoading : recentComments.isLoading}
                   historyExpanded={historyExpanded}
                   onExpandHistory={expandHistory}
