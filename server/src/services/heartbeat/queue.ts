@@ -706,6 +706,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     try {
       const attempt = () => db.transaction(async (tx) => {
         terminal = null;
+        if (stage === "claim") {
+          const [company] = await tx.select({ status: companies.status }).from(companies)
+            .where(eq(companies.id, run.companyId)).for("share");
+          if (company?.status !== "active") return null;
+        }
         // Same queue-edit lock order, then the close committer's conversation
         // row. NOWAIT releases partial locks on contention. Claim defers to the
         // queue; dispatch retries this transaction before considering failure.
@@ -1029,6 +1034,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     deferredCancellations?: Array<() => Promise<void>>,
     slots?: { full: boolean },
   ) {
+    async function lockActiveCompanyForClaim(tx: Db) {
+      const [company] = await tx
+        .select({ status: companies.status })
+        .from(companies)
+        .where(eq(companies.id, run.companyId))
+        .for("share");
+      return company?.status === "active";
+    }
+
     if (run.status !== "queued") return run;
     // Every start path ends here (dispatch passes, executeRun of a queued run,
     // a delivered continuation). A server whose run admission is closed (it
@@ -1538,6 +1552,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               // run becomes running, a concurrent discard must observe the
               // claimed wake and return an explicit conflict; if discard wins,
               // this claim observes the cancelled queue and does no work.
+              if (!(await lockActiveCompanyForClaim(tx as unknown as Db))) {
+                return { kind: "stale" as const, run: null };
+              }
               const issueClaim = await lockIssueExecutionClaim(tx as unknown as Db);
               if (issueClaim.blocked) return { kind: "stale" as const, run: null };
               const wake = await tx
@@ -1892,6 +1909,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
           }
           return tx.transaction(async (claimTx) => {
+            if (!(await lockActiveCompanyForClaim(claimTx as unknown as Db))) return null;
             const issueClaim = await lockIssueExecutionClaim(claimTx as unknown as Db);
             if (issueClaim.blocked) return null;
             if (run.wakeupRequestId) await claimTx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
@@ -3106,6 +3124,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       queuedCommentIdsFromRunContext(enrichedContextSnapshot).length === 0 &&
       !isInteractionResolutionWakePayload(payload ?? {}) &&
       !hasInteractionContinuationWakeContext(enrichedContextSnapshot);
+    type WakeupTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+    const lockActiveCompanyForWakeup = async (tx: WakeupTx) => {
+      const lockedCompany = await tx
+        .select({ status: companies.status })
+        .from(companies)
+        .where(eq(companies.id, agent.companyId))
+        .for("share")
+        .then((rows) => rows[0] ?? null);
+      if (lockedCompany?.status === "active") return true;
+      if (opts.requestedByActorType === "user") {
+        throw conflict("Company is not active", { status: lockedCompany?.status ?? "missing" });
+      }
+      return false;
+    };
     const writeSkippedRequest = async (
       skipReason: string,
       patch: Partial<typeof agentWakeupRequests.$inferInsert> = {},
@@ -3579,7 +3611,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const issuePostCommitActions: IssuePostCommitAction[] = [];
 
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
-        { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
+        { companyId: agent.companyId, issueId, durableChatRequest: durableRequest,
+          checkCompanyAdmission: lockActiveCompanyForWakeup },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
@@ -5421,6 +5454,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     const queuedRunId = randomUUID();
     const queueOutcome = await db.transaction(async (tx) => {
+      if (!(await lockActiveCompanyForWakeup(tx))) {
+        return { kind: "skipped" as const };
+      }
       await notifyRunDispatch(tx, { companyId: agent.companyId, issueId: readNonEmptyString(enrichedContextSnapshot.issueId),
         runId: readNonEmptyString(enrichedContextSnapshot.issueId) ? undefined : queuedRunId });
       await tx.execute(
