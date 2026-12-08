@@ -3074,8 +3074,8 @@ function OnboardingWizardInner({
             (config, adapters, environmentId) => { hireAdapterConfig = config; qualifiedDiscovery = { adapters, environmentId }; }, existingAgent, config => { hireAdapterConfig = config; }));
         if (!result || !isCurrent()) return;
         // Block the hire on a failed environment test. Also block it on a
-        // pass or a warn result that reports missing authentication — the
-        // agent cannot run without one of those.
+        // pass or a warn result that reports a problem the agent cannot run
+        // with, such as missing authentication or an unavailable model.
         if (blocksAgentCreate(result)) {
           const nativeConnectionError = ["codex_local", "claude_local"].includes(adapterType) && result.adapterType === "paperclip_runner"
             ? result.checks.find(check => check.level === "error")?.message : undefined;
@@ -3084,7 +3084,7 @@ function OnboardingWizardInner({
               ? cloudInstance
                 ? "Paperclip couldn't finish connecting this agent. Try connecting again."
                 : "The environment test failed. Fix the reported checks before you hire this agent."
-              : "No working authentication was found. Fix the reported checks before you hire this agent."),
+              : "Fix the reported checks before you hire this agent."),
           );
           return;
         }
