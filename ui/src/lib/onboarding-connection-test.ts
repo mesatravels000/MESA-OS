@@ -10,7 +10,7 @@ const ADAPTER_MODEL_UNAVAILABLE_CHECK_CODES = new Set([
 /**
  * Whether an adapter environment test result blocks creating the onboarding
  * agent. True on `status === "fail"` and on `warn`/`pass` results carrying
- * `ADAPTER_AUTH_MISSING_CHECK_CODE` or a model-unavailable code.
+ * `ADAPTER_AUTH_MISSING_CHECK_CODE`.
  */
 export function blocksAgentCreate(result: AdapterEnvironmentTestResult): boolean {
   if (result.status === "fail") return true;

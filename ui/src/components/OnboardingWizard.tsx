@@ -236,14 +236,6 @@ type Step = 0 | 1 | 2 | 3 | 4 | 5;
 // wizard's registry-driven approach rather than a fixed union.
 type AdapterType = string;
 
-/**
- * Harnesses offered behind the connect step's Advanced tab.
- *
- * All four authenticate with a single provider API key and take their model from
- * the adapter's own default, so the step's key field and model query already
- * cover them. Kimi, Pi and Hermes need extra per-harness fields (an environment
- * pair, a provider/model pair, a gateway URL), which is why they are not here.
- */
 const ADVANCED_ONBOARDING_ADAPTER_TYPES = new Set([
   "gemini_local",
   "grok_local",
@@ -312,14 +304,8 @@ function apiKeyEnvKeyFor(adapterType: string): string {
   return API_KEY_ENV_KEYS[adapterType] ?? "API_KEY";
 }
 
-/**
- * OpenCode's first guess on this step. The step asks for an OpenRouter key, so
- * the model has to be one that key can reach — `DEFAULT_OPENCODE_LOCAL_MODEL`
- * names OpenCode's OpenAI provider and would need an OpenAI key instead.
- */
 const DEFAULT_ONBOARDING_OPENCODE_MODEL = "openrouter/anthropic/claude-sonnet-4.6";
 
-/** The model an advanced harness runs on when the customer has not picked one. */
 function defaultModelFor(adapterType: string): string {
   if (adapterType === "opencode_local") return DEFAULT_ONBOARDING_OPENCODE_MODEL;
   if (adapterType === "gemini_local") return DEFAULT_GEMINI_LOCAL_MODEL;
@@ -619,8 +605,6 @@ function OnboardingWizardInner({
       && typeof saved.createdCompanyId === "string" && (!existingCompanyId || existingCompanyId === saved.createdCompanyId)
       && typeof saved.openedClaudeSessionId === "string" ? saved.openedClaudeSessionId : null);
   const [sourcePicked, setSourcePicked] = useState(Boolean(openedClaudeSessionId));
-  // Which half of the source row is on screen. Only ever a presentation choice:
-  // `adapterType` is the answer, and it can name a source on either tab.
   const [sourceTab, setSourceTab] = useState<"recommended" | "advanced">(() =>
     ADVANCED_ONBOARDING_ADAPTER_TYPES.has(adapterType) ? "advanced" : "recommended");
   const [desktopNudgeDismissedFor, setDesktopNudgeDismissedFor] = useState<string | null>(null);
@@ -718,8 +702,6 @@ function OnboardingWizardInner({
     : savedKeys.options[0]?.id;
   const selectedApiKey = savedKeys.options.find((option) => option.id === selectedApiKeyId);
   const isAdvancedSource = ADVANCED_ONBOARDING_ADAPTER_TYPES.has(adapterType);
-  // Advanced harnesses connect with an API key only; the subscription half of
-  // this step's card is Claude/Codex-specific.
   const credentialMode = isAdvancedSource ? "api" : credentialModeChoice ?? (
     (savedKeys.subscriptions.length > 0 || (adapterType === "claude_local" && savedKeys.storedLogin.data))
       ? "subscription" : savedKeys.options.length || adapterType === "opencode_local" ? "api" : "subscription"
@@ -1223,20 +1205,9 @@ function OnboardingWizardInner({
     queryFn: () => agentsApi.adapterModels(createdCompanyId!, adapterType, { environmentId: null }),
     enabled: Boolean(createdCompanyId) && effectiveOnboardingOpen && step === 4 && ONBOARDING_ADAPTER_TYPES.has(adapterType),
     });
-  /**
-   * OpenCode refuses to run a model its own `opencode models` list does not
-   * carry, and this step has no model chooser. Start from an OpenRouter model —
-   * the provider the key field asks for — as soon as the host's list says which
-   * ones exist, so a host without the guessed model can still connect.
-   */
   useEffect(() => {
     if (adapterType !== "opencode_local" || !adapterModels?.length) return;
-    // If the already-selected model is valid in the adapter list, keep it.
     if (adapterModels.some((entry) => entry.id === model)) return;
-    // Snap to the OpenRouter catalog model (e.g. openrouter/anthropic/claude-sonnet-4.6)
-    // instead of requiring a match in the server's local OpenCode model list.
-    // This lets a sandbox that supports OpenCode connect even when the server has
-    // no local OpenCode installation and its built-in list contains no openrouter/ models.
     const preferred = adapterModels.find((entry) => entry.id.startsWith("openrouter/"));
     if (preferred) setModel(preferred.id);
   }, [adapterType, adapterModels, model]);
@@ -1535,9 +1506,6 @@ function OnboardingWizardInner({
         isVisualAdapterChoice(a.type)
       )
       .map((a) => ({ ...getAdapterDisplay(a.type), type: a.type }))
-      // The same creation policy the Add agent picker uses. Recommended
-      // harnesses are what the step has always offered; the advanced ones must
-      // not appear where the deployment policy would refuse the hire.
       .filter((a) => a.recommended || isNewAgentAdapterAllowed(a.type, {
         cloud: Boolean(cloudInstance),
         harnessPolicy,
@@ -1554,9 +1522,6 @@ function OnboardingWizardInner({
     [recommendedAdapters, advancedAdapters],
   );
 
-  // Nothing recommended available (a cloud registry without Claude or Codex)
-  // means the only sources on the step are the advanced ones — show that tab
-  // rather than an empty row behind a dead first tab.
   useEffect(() => {
     if (adapterRegistryLoaded && recommendedAdapters.length === 0 && advancedAdapters.length > 0) {
       setSourceTab("advanced");
@@ -2964,12 +2929,6 @@ function OnboardingWizardInner({
           return;
         }
         const discoveredModels = adapterModels ?? [];
-        // Allow the model if it matches an entry in the adapter model list,
-        // OR if it is an OpenRouter model from the catalog (the onboarding path
-        // uses openrouter/anthropic/claude-sonnet-4.6 as the default OpenCode model).
-        // This lets a sandbox that supports OpenCode connect even when the server
-        // has no local OpenCode installation and its built-in list contains no
-        // openrouter/ models.
         const modelStartsWithOpenRouter = selectedModelId.startsWith("openrouter/");
         const modelIsInAdapterModels = discoveredModels.some(
           (entry) => entry.id === selectedModelId,
@@ -3074,8 +3033,8 @@ function OnboardingWizardInner({
             (config, adapters, environmentId) => { hireAdapterConfig = config; qualifiedDiscovery = { adapters, environmentId }; }, existingAgent, config => { hireAdapterConfig = config; }));
         if (!result || !isCurrent()) return;
         // Block the hire on a failed environment test. Also block it on a
-        // pass or a warn result that reports a problem the agent cannot run
-        // with, such as missing authentication or an unavailable model.
+        // pass or a warn result that reports missing authentication — the
+        // agent cannot run without one of those.
         if (blocksAgentCreate(result)) {
           const nativeConnectionError = ["codex_local", "claude_local"].includes(adapterType) && result.adapterType === "paperclip_runner"
             ? result.checks.find(check => check.level === "error")?.message : undefined;
@@ -3736,7 +3695,6 @@ function OnboardingWizardInner({
                         id: opt.type,
                         label: CONNECT_SOURCE_NAMES[opt.type] ?? opt.label,
                         icon: <ModelSourceMark type={opt.type} Fallback={opt.icon} />,
-                        // Advanced harnesses are API-key only on this step.
                         ...(ADVANCED_ONBOARDING_ADAPTER_TYPES.has(opt.type)
                           ? { credentialMode: "api" as const }
                           : {}),
