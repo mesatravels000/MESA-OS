@@ -314,6 +314,14 @@ import {
   verifyToolArgumentsSignature,
 } from "./tool-content-guards.js";
 import { extendApprovedExecutionWaitDeadline } from "./approved-execution-wait.js";
+import {
+  McpSnapshotHandleStore,
+  prepareMcpResultSnapshotHandles,
+  resolveMcpArgumentSnapshotHandles,
+  restoreMcpResultSnapshotHandles,
+  SnapshotReferenceExpiredError,
+  type SnapshotHandleScope,
+} from "./mcp-snapshot-handles.js";
 import { agentGrantPreference, agentGrantScope } from "./tool-access/connections/agent-grant.js";
 
 const DEFAULT_SESSION_TTL_MS = 15 * 60 * 1000;
@@ -1545,6 +1553,72 @@ export function createToolGatewayService(
   // MCP Apps view documents can reach MCP_APP_MAX_HTML_BYTES; larger results are not cached.
   const mcpContextCache = new McpResultCache<unknown>(500, Date.now, 32 * 1024 * 1024, MCP_APP_MAX_HTML_BYTES + 64 * 1024);
   const mcpContinuations = new McpResultCache<{ requestState: string }>(512);
+  const snapshotHandleStore = new McpSnapshotHandleStore({ now: options.now });
+
+  function snapshotHandleScope(
+    session: Pick<ToolGatewaySession, "companyId" | "agentId" | "originatingAgentId">,
+    tool: Pick<ToolGatewayDescriptor, "connectionId" | "catalogEntryId" | "name">,
+  ): SnapshotHandleScope {
+    return {
+      companyId: session.companyId,
+      scopeKey: tool.connectionId ?? tool.catalogEntryId ?? tool.name,
+      agentId: session.originatingAgentId ?? session.agentId ?? null,
+    };
+  }
+
+  function resolveMcpParametersWithSnapshotHandles<T>(
+    session: ToolGatewaySession,
+    tool: ToolGatewayDescriptor,
+    parameters: T,
+  ): T {
+    try {
+      return resolveMcpArgumentSnapshotHandles(
+        snapshotHandleStore,
+        parameters,
+        snapshotHandleScope(session, tool),
+      );
+    } catch (err) {
+      if (err instanceof SnapshotReferenceExpiredError) {
+        throw new ToolGatewayHttpError(409, err.message, "snapshot_reference_expired");
+      }
+      throw err;
+    }
+  }
+
+  async function validateMcpOrToolResult(
+    session: ToolGatewaySession,
+    tool: ToolGatewayDescriptor,
+    result: unknown,
+    isMcpResult: boolean,
+    classifierOptions: { approvedAction?: boolean; signal?: AbortSignal },
+    invocationId: string,
+  ) {
+    if (!isMcpResult) {
+      return validateToolContent({
+        value: result,
+        direction: "result",
+        sensitiveMode: "redact",
+        promptInjectionMode: "block",
+        classifier: resultClassifier(session, tool, invocationId, classifierOptions),
+      });
+    }
+    const { sanitizedResult, handlesByPath } = prepareMcpResultSnapshotHandles(
+      snapshotHandleStore,
+      result,
+      snapshotHandleScope(session, tool),
+    );
+    const validation = await validateToolContent({
+      value: sanitizedResult,
+      direction: "result",
+      sensitiveMode: "redact",
+      promptInjectionMode: "block",
+      classifier: resultClassifier(session, tool, invocationId, classifierOptions),
+    });
+    return {
+      ...validation,
+      value: restoreMcpResultSnapshotHandles(validation.value, handlesByPath),
+    };
+  }
   async function persistMcpProtocolVersion(connection: typeof toolConnections.$inferSelect, protocolVersion: string) {
     if (asRecord(connection.config)?.mcpProtocolVersion === protocolVersion) return;
     const saved = await saveMcpNegotiation(db, connection, { mcpProtocolVersion: protocolVersion });
@@ -8398,6 +8472,11 @@ export function createToolGatewayService(
       session,
       tool,
     );
+    // Saved identities (tasks, question rounds, continuations) use the
+    // arguments as the agent sent them, snapshot handles included, so a keyed
+    // retry hashes the same form. Only the outbound request carries raw tokens.
+    const identityParameters = parameters;
+    parameters = resolveMcpParametersWithSnapshotHandles(session, tool, parameters);
     await assertApplicationFeatureAvailable(tool.applicationKey);
     // Recheck immediately before dispatch, including previously approved calls
     // and connections whose stored grant/catalog predates scope reduction.
@@ -8672,7 +8751,7 @@ export function createToolGatewayService(
       }
       // The server's "try again" state from the previous identical call, if any.
       // Tied to the server that issued the state: a changed URL starts fresh.
-      const continuationKey = `${connection.id}:${createHash("sha256").update(String(endpoint)).digest("hex")}:${grant.id}:${session.agentId}:${upstreamToolName}:${createHash("sha256").update(JSON.stringify(parameters ?? {})).digest("hex")}`;
+      const continuationKey = `${connection.id}:${createHash("sha256").update(String(endpoint)).digest("hex")}:${grant.id}:${session.agentId}:${upstreamToolName}:${createHash("sha256").update(JSON.stringify(identityParameters ?? {})).digest("hex")}`;
       const continuation = mcpContinuations.get(continuationKey);
       // A person can answer the app's questions only when the call belongs to a task.
       const elicitationCall: McpElicitationCall | null = session.issueId ? {
@@ -8681,7 +8760,7 @@ export function createToolGatewayService(
         // Forwarded routing headers (such as a tenant) are part of the call:
         // one tenant's answers never go out with another tenant's headers.
         callIdentity: mcpElicitationCallIdentity(continuationKey, mcpTaskArgumentsIdentity(mcpTaskCallerHeaders(connection, callerHeaders))),
-        argumentsIdentity: mcpTaskArgumentsIdentity(parameters),
+        argumentsIdentity: mcpTaskArgumentsIdentity(identityParameters),
         appName: tool.applicationDisplayName?.trim() || connection.name.trim() || "The app",
       } : null;
       // A question round this exact call left for a person (stateless MCP).
@@ -8775,7 +8854,7 @@ export function createToolGatewayService(
       // A stateless server may answer with a task. The same call (request,
       // grant, agent, and task) attaches to an undelivered one instead of
       // sending tools/call again, so retries and recovered runs never repeat work.
-      const taskArgumentsIdentity = mcpTaskArgumentsIdentity(parameters);
+      const taskArgumentsIdentity = mcpTaskArgumentsIdentity(identityParameters);
       // Forwarded caller headers the connection allows (such as a tenant)
       // route the call too, so they are part of a task's identity. Per-run
       // metadata headers and credentials are not: they change on recovery.
@@ -9342,6 +9421,7 @@ export function createToolGatewayService(
       session,
       tool,
     );
+    parameters = resolveMcpParametersWithSnapshotHandles(session, tool, parameters);
     const grant = await resolveConnectionGrant(session, connection);
     const template = await resolveLocalStdioRuntimeTemplate(connection);
     const env = await localStdioEnvironment(
@@ -10418,12 +10498,14 @@ export function createToolGatewayService(
         );
       }
       const result = connectedMcpExecution.result;
-      resultValidation = await validateToolContent({
-        value: result,
-        direction: "result",
-        sensitiveMode: "redact",
-        promptInjectionMode: "block", classifier: resultClassifier(args.session, args.tool, args.invocationId, { signal: args.signal, approvedAction: Boolean(args.session.approvedInvocationId) }),
-      });
+      resultValidation = await validateMcpOrToolResult(
+        args.session,
+        args.tool,
+        result,
+        args.tool.providerType === "mcp_remote_http" || args.tool.providerType === "mcp_local_stdio" || args.tool.providerType === "provider_rest",
+        { signal: args.signal, approvedAction: Boolean(args.session.approvedInvocationId) },
+        args.invocationId,
+      );
       const providerResult = asRecord(resultValidation.value);
       if (providerResult?.error) {
         const githubCode = isGitHubAccessErrorCode(providerResult.errorCode) ? providerResult.errorCode : null;
@@ -11306,12 +11388,14 @@ export function createToolGatewayService(
                 "approved_execution_unsupported",
               );
             })();
-      const resultValidation = await validateToolContent({
-        value: result,
-        direction: "result",
-        sensitiveMode: "redact",
-        promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocation.id, { approvedAction: true }),
-      });
+      const resultValidation = await validateMcpOrToolResult(
+        session,
+        tool,
+        result,
+        Boolean(connectedMcpExecution),
+        { approvedAction: true },
+        invocation.id,
+      );
       const resultRecord = asRecord(resultValidation.value);
       if (resultRecord?.error) {
         const githubCode = isGitHubAccessErrorCode(resultRecord.errorCode) ? resultRecord.errorCode : null;
@@ -14355,12 +14439,14 @@ export function createToolGatewayService(
                 executionTimeoutMs,
               ));
 
-        const resultValidation = await validateToolContent({
-          value: result,
-          direction: "result",
-          sensitiveMode: "redact",
-          promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocationId, { approvedAction: Boolean(input.approvedActionRequestId), signal: input.signal }),
-        });
+        const resultValidation = await validateMcpOrToolResult(
+          session,
+          tool,
+          result,
+          Boolean(connectedMcpExecution),
+          { approvedAction: Boolean(input.approvedActionRequestId), signal: input.signal },
+          invocationId,
+        );
         const completedAt = new Date();
         const validatedMcpResult = connectedMcpExecution || tool.providerType === "paperclip_plugin_connection"
           ? asRecord(resultValidation.value)
