@@ -218,9 +218,6 @@ test.describe("Onboarding wizard", () => {
   });
 
   test("the Advanced tab carries the chosen harness and its provider through to the hire", async ({ page }) => {
-    // Stubbed on purpose: this proves the tab hands Gemini and its Google key to
-    // the probe and the hire. That the key itself works is Google's answer, not
-    // this test's.
     await page.route("**/test-environment", route => route.fulfill({
       contentType: "application/json",
       body: JSON.stringify({

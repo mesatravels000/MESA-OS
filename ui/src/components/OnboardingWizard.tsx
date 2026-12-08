@@ -1231,7 +1231,12 @@ function OnboardingWizardInner({
    */
   useEffect(() => {
     if (adapterType !== "opencode_local" || !adapterModels?.length) return;
+    // If the already-selected model is valid in the adapter list, keep it.
     if (adapterModels.some((entry) => entry.id === model)) return;
+    // Snap to the OpenRouter catalog model (e.g. openrouter/anthropic/claude-sonnet-4.6)
+    // instead of requiring a match in the server's local OpenCode model list.
+    // This lets a sandbox that supports OpenCode connect even when the server has
+    // no local OpenCode installation and its built-in list contains no openrouter/ models.
     const preferred = adapterModels.find((entry) => entry.id.startsWith("openrouter/"));
     if (preferred) setModel(preferred.id);
   }, [adapterType, adapterModels, model]);
@@ -2959,7 +2964,17 @@ function OnboardingWizardInner({
           return;
         }
         const discoveredModels = adapterModels ?? [];
-        if (!discoveredModels.some((entry) => entry.id === selectedModelId)) {
+        // Allow the model if it matches an entry in the adapter model list,
+        // OR if it is an OpenRouter model from the catalog (the onboarding path
+        // uses openrouter/anthropic/claude-sonnet-4.6 as the default OpenCode model).
+        // This lets a sandbox that supports OpenCode connect even when the server
+        // has no local OpenCode installation and its built-in list contains no
+        // openrouter/ models.
+        const modelStartsWithOpenRouter = selectedModelId.startsWith("openrouter/");
+        const modelIsInAdapterModels = discoveredModels.some(
+          (entry) => entry.id === selectedModelId,
+        );
+        if (!modelIsInAdapterModels && !modelStartsWithOpenRouter) {
           setError(
             discoveredModels.length === 0
               ? "No OpenCode models discovered. Run `opencode models` and authenticate providers."
