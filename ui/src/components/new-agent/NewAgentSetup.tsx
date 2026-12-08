@@ -8,7 +8,7 @@ import { AiConnectionField, aiProviderForAdapter } from "../ai-connections/AiCon
 import type { AiConnectionBinding } from "@paperclipai/shared";
 import type { AgentRunner, AgentRunnerChoice } from "@paperclipai/shared";
 import { SelectPopover } from "../ui/select";
-import { DEFAULT_CODEX_LOCAL_MODEL } from "@paperclipai/adapter-codex-local";
+import { DEFAULT_CODEX_LOCAL_MODEL, resolveCodexLocalDefaultModelForPlan } from "@paperclipai/adapter-codex-local";
 import {
   SETUP_CREDENTIAL_KEYS,
   SETUP_LOGIN_HINTS,
@@ -32,6 +32,7 @@ import type {
 } from "@paperclipai/shared";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE, preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, isAgentStatusInvokable, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness } from "@paperclipai/shared";
 import { useNavigate, useSearchParams } from "@/lib/router";
+import { aiConnectionsApi } from "@/api/ai-connections";
 import { agentsApi } from "@/api/agents";
 import { agentComputerHostsLogin, useAgentComputerLogin } from "@/lib/agent-computer-login";
 import { ApiError } from "@/api/client";
@@ -199,6 +200,40 @@ function Setup({
   const [choosingAdapter, setChoosingAdapter] = useState(false);
   const aiBinding = runtimeAiBinding ?? connection?.aiConnection;
   const connectionModels = useConnectionModels(companyId, aiBinding, brandType);
+  const codexResponsibleAccounts = useQuery({
+    queryKey: ["ai-connections", companyId],
+    queryFn: () => aiConnectionsApi.list(companyId!),
+    enabled: Boolean(
+      companyId
+      && brandType === "codex_local"
+      && aiBinding?.mode === "responsible_user",
+    ),
+    staleTime: 60_000,
+  });
+  const resolvedCodexConnection =
+    aiBinding?.mode === "responsible_user"
+      ? codexResponsibleAccounts.data?.connections.find(
+          (c) =>
+            c.provider === aiBinding.provider
+            && c.isDefault
+            && c.ownerUserId === codexResponsibleAccounts.data?.currentUserId
+            && c.ownership === "personal",
+        )
+      : undefined;
+  const resolvedCodexConnectionId =
+    aiBinding?.mode === "responsible_user"
+      ? resolvedCodexConnection?.id ?? null
+      : aiBinding?.connectionId ?? null;
+  const resolvedCodexGrantId =
+    aiBinding?.mode === "responsible_user"
+      ? resolvedCodexConnection?.grantId ?? undefined
+      : aiBinding?.grantId ?? undefined;
+  const codexUsage = useQuery({
+    queryKey: ["ai-connection-usage", companyId, resolvedCodexConnectionId, resolvedCodexGrantId ?? null],
+    queryFn: () => aiConnectionsApi.probeUsage(companyId!, resolvedCodexConnectionId!, resolvedCodexGrantId),
+    enabled: Boolean(companyId && brandType === "codex_local" && resolvedCodexConnectionId),
+    staleTime: 60_000,
+  });
   const [repository, setRepository] = useState("");
   const [branch, setBranch] = useState("");
   const [createdInSession, setCreated] = useState<Agent | null>(null);
@@ -475,6 +510,7 @@ function Setup({
     nextConnection = connection,
     binding = selectedBinding,
     setupRunner?: AgentRunner,
+    planType: string | null | undefined = codexUsage.data?.planType,
   ): Record<string, unknown> {
     const values = {
       ...defaultCreateValues,
@@ -482,7 +518,10 @@ function Setup({
       runner,
       resolvedRunner: runner === "auto" ? setupRunner ?? defaultRunner : runner,
       model:
-        model || (brandType === "codex_local" ? DEFAULT_CODEX_LOCAL_MODEL : ""),
+        model
+        || (brandType === "codex_local"
+          ? resolveCodexLocalDefaultModelForPlan(planType)
+          : ""),
       thinkingEffort: effort,
       dangerouslyBypassSandbox: adapterType === "codex_local" && runner === "legacy",
       envBindings: nextConnection?.env ?? {},
@@ -567,7 +606,7 @@ function Setup({
     }
     return config;
   }
-  function preparedConfig(nextConnection = connection, setupRunner?: AgentRunner) {
+  function preparedConfig(nextConnection = connection, setupRunner?: AgentRunner, planType?: string | null) {
     if (nativeCursorCloud && !model.trim()) throw new Error("Enter the exact Cursor Cloud model ID.");
     if (isKimi && !model.trim()) throw new Error("Enter the exact Kimi model ID.");
     if (isKimi && !apiKey.trim() && !selectedBinding) throw new Error("Enter KIMI_API_KEY or select an organization secret.");
@@ -603,7 +642,7 @@ function Setup({
     }
     if (usingKimiApi && !kimiModel.trim())
       throw new Error("Enter the Kimi API model name.");
-    return buildConfig(nextConnection, selectedBinding, setupRunner);
+    return buildConfig(nextConnection, selectedBinding, setupRunner, planType ?? codexUsage.data?.planType);
   }
   function pendingCredentials(nextConnection = connection) {
     if (aiBinding || nextConnection?.aiConnection) return {};
@@ -674,12 +713,57 @@ function Setup({
     setScreen(binding || !connectionAdapter ? "runtime" : "connect");
   }, [savedAgent.data, companyId, connectionAdapter, brandType]);
 
+  async function resolveCodexPlanType(
+    nextConnection = connection,
+  ): Promise<string | null | undefined> {
+    if (!companyId || brandType !== "codex_local" || model) return undefined;
+    const binding = runtimeAiBinding ?? nextConnection?.aiConnection;
+    if (!binding) return codexUsage.data?.planType;
+    let connectionId: string | null = null;
+    let grantId: string | undefined = undefined;
+    if (binding.mode === "responsible_user") {
+      try {
+        const accounts = await cache.ensureQueryData({
+          queryKey: ["ai-connections", companyId],
+          queryFn: () => aiConnectionsApi.list(companyId),
+          staleTime: 60_000,
+        });
+        const matched = accounts.connections.find(
+          (c) =>
+            c.provider === binding.provider
+            && c.isDefault
+            && c.ownerUserId === accounts.currentUserId
+            && c.ownership === "personal",
+        );
+        connectionId = matched?.id ?? null;
+        grantId = matched?.grantId ?? undefined;
+      } catch {
+        return codexUsage.data?.planType;
+      }
+    } else {
+      connectionId = binding.connectionId ?? null;
+      grantId = binding.grantId ?? undefined;
+    }
+    if (!connectionId) return undefined;
+    try {
+      const usage = await cache.ensureQueryData({
+        queryKey: ["ai-connection-usage", companyId, connectionId, grantId ?? null],
+        queryFn: () => aiConnectionsApi.probeUsage(companyId, connectionId, grantId),
+        staleTime: 60_000,
+      });
+      return usage?.planType;
+    } catch {
+      return codexUsage.data?.planType;
+    }
+  }
+
   async function saveDraft(nextConnection = connection, exit = false, testedConfig?: Record<string, unknown>, selectedEnvironment = environmentOverride) {
     if (pendingAntigravity) return;
     if (!created || completed) return;
     const binding = runtimeAiBinding ?? nextConnection?.aiConnection;
     const { aiConnection: _previousBinding, ...runtimeConfig } = created.runtimeConfig;
-    const config = testedConfig ?? buildConfig(nextConnection);
+    const codexPlanType = testedConfig ? undefined : await resolveCodexPlanType(nextConnection);
+    const config = testedConfig ?? buildConfig(nextConnection, selectedBinding, undefined, codexPlanType);
     const staged: Array<{ remove: () => Promise<unknown> }> = [];
     let submitted = false;
     const rememberCredentials = () => {
@@ -760,7 +844,9 @@ function Setup({
         qualificationTransition.current = { run, companyId, environmentId, runner: qualified.runner };
         cache.setQueryData(queryKeys.adapters.availability(companyId, environmentId), qualified.adapters);
       }
-      const config = preparedConfig(nextConnection, qualified?.runner);
+      const codexPlanType = await resolveCodexPlanType(nextConnection);
+      if (run !== generation.current || setupEnvironmentRef.current !== setupEnvironment) return null;
+      const config = preparedConfig(nextConnection, qualified?.runner, codexPlanType);
       // A saved setup draft would otherwise supply its old managed binding to
       // the probe when this request intentionally uses harness authentication.
       if (created?.runtimeConfig.aiConnection && !runtimeAiBinding && !nextConnection?.aiConnection) {
