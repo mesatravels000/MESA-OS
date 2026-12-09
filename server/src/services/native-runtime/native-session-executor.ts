@@ -9337,6 +9337,7 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "native_session_cleanup_quarantined" ||
     sourceFailureCode === "native_adopted_runner_authentication_timeout" ||
     sourceFailureCode === "native_provider_usage_limit" ||
+    sourceFailureCode === "native_command_payload_too_large" ||
     sourceFailureCode === NATIVE_PROVIDER_SESSION_CLOSED ||
     sourceFailureCode === NATIVE_PROVIDER_STARTUP_REJECTED ||
     sourceFailureCode === NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER ||
@@ -9587,7 +9588,8 @@ function classifyNativeSessionFailure(
   | typeof NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
   | typeof NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE
   | typeof RUNNER_REVISION_MISMATCH_CODE
-  | "native_session_interrupted" {
+  | "native_session_interrupted"
+  | "native_command_payload_too_large" {
   if (findNativePredecessorRetirementUnproven(error)) return NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
   if (findNativeFailedBeforeProviderTurn(error)) return NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE;
   if (isRunnerRevisionMismatch(error)) return RUNNER_REVISION_MISMATCH_CODE;
@@ -9682,6 +9684,9 @@ function classifyNativeSessionFailure(
   }
   if (/provider_frame_too_large|stdout frame exceeded/i.test(message)) {
     return "provider_frame_too_large";
+  }
+  if (/command_payload_too_large/i.test(message)) {
+    return "native_command_payload_too_large";
   }
   if (
     /provider_transport_failed|invalid JSON-RPC|provider failed/i.test(message)
@@ -14273,6 +14278,8 @@ async function executePaperclipNativeSessionAttempt(
                 ? NATIVE_PROVIDER_STATE_INCOMPATIBLE_ACTION
               : sourceFailureCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING
                 ? NATIVE_PROVIDER_SIDE_EFFECT_PENDING_ACTION
+              : sourceFailureCode === "native_command_payload_too_large"
+                ? "The persisted command exceeds the durable journal size bound; rebuilding the same command always fails. Shrink the command input or context, then explicitly retry."
                 : recoveryEvidence.recoveryMode === "ambiguous_state"
                   ? "Inspect the original provider failure and explicitly resolve the ambiguous session state; do not open a replacement provider session."
                   : integrityFailure
